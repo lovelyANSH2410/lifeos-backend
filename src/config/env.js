@@ -40,5 +40,10 @@ export default {
   VAULT_ENCRYPTION_KEY: process.env.VAULT_ENCRYPTION_KEY,
   // Razorpay configuration
   RAZORPAY_KEY_ID: process.env.RAZORPAY_KEY_ID,
-  RAZORPAY_KEY_SECRET: process.env.RAZORPAY_KEY_SECRET
+  RAZORPAY_KEY_SECRET: process.env.RAZORPAY_KEY_SECRET,
+  // AI Brain configuration
+  GOOGLE_AI_API_KEY: process.env.GOOGLE_AI_API_KEY,
+  OPENAI_API_KEY: process.env.OPENAI_API_KEY,
+  BRAIN_ENABLED: process.env.BRAIN_ENABLED !== 'false',
+  BRAIN_DAILY_COST_LIMIT_USD: parseFloat(process.env.BRAIN_DAILY_COST_LIMIT_USD || '1.20'),
 };

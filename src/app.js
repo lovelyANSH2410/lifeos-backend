@@ -29,15 +29,20 @@ import overviewRoutes from './modules/money/overview/overview.routes.js';
 import { examRouter, subjectRouter, topicRouter } from './modules/exams/exam.routes.js';
 import studyEventRoutes from './modules/studyEvents/studyEvent.routes.js';
 import doubtRoutes from './modules/doubts/doubt.routes.js';
+import brainRoutes from './modules/brain/brain.routes.js';
 
 const app = express();
 
 // Security middleware
 app.use(helmet());
 
-// CORS configuration
+// CORS configuration — supports comma-separated list of allowed origins
+const allowedOrigins = env.CORS_ORIGIN === '*'
+  ? '*'
+  : env.CORS_ORIGIN.split(',').map(o => o.trim());
+
 app.use(cors({
-  origin: env.CORS_ORIGIN,
+  origin: allowedOrigins,
   credentials: true
 }));
 
@@ -89,6 +94,9 @@ app.use('/api/subjects', subjectRouter);
 app.use('/api/topics', topicRouter);
 app.use('/api/study-events', studyEventRoutes);
 app.use('/api', doubtRoutes);
+
+// AI Brain routes
+app.use('/api/brain', brainRoutes);
 
 // Placeholder routes for future modules
 app.use('/api/tasks', (req, res) => {
