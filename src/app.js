@@ -30,6 +30,7 @@ import { examRouter, subjectRouter, topicRouter } from './modules/exams/exam.rou
 import studyEventRoutes from './modules/studyEvents/studyEvent.routes.js';
 import doubtRoutes from './modules/doubts/doubt.routes.js';
 import brainRoutes from './modules/brain/brain.routes.js';
+import { CALENDAR_CALLBACK_PATH } from './modules/brain/connectors/google-calendar/oauth.js';
 
 const app = express();
 
@@ -39,7 +40,15 @@ app.use(helmet());
 // CORS configuration — supports comma-separated list of allowed origins
 const allowedOrigins = env.CORS_ORIGIN === '*'
   ? '*'
-  : env.CORS_ORIGIN.split(',').map(o => o.trim());
+  : env.CORS_ORIGIN.split(',').map(origin => origin.trim()).flatMap(origin => {
+    // Both loopback names can reach the local frontend on the same port.
+    if (env.NODE_ENV !== 'development') return [origin];
+    const loopback = /^(https?:\/\/)(localhost|127\.0\.0\.1)(:\d+)?$/.exec(origin);
+    if (!loopback) return [origin];
+    const [, protocol, host, port = ''] = loopback;
+    const alias = host === 'localhost' ? '127.0.0.1' : 'localhost';
+    return [origin, `${protocol}${alias}${port}`];
+  });
 
 app.use(cors({
   origin: allowedOrigins,
@@ -51,11 +60,9 @@ app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
 // Logging middleware
-if (env.NODE_ENV === 'development') {
-  app.use(morgan('dev'));
-} else {
-  app.use(morgan('combined'));
-}
+app.use(morgan(env.NODE_ENV === 'development' ? 'dev' : 'combined', {
+  skip: req => req.path.replace(/\/$/, '').toLowerCase() === CALENDAR_CALLBACK_PATH
+}));
 
 // Rate limiting
 app.use('/api/', apiLimiter);

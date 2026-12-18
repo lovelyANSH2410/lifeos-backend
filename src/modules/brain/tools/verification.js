@@ -1,75 +1,49 @@
+import { getTransactionById } from '../../money/transactions/transaction.service.js';
 import DiaryEntry from '../../diary/diary.model.js';
+import { findTrip } from './dispatcher.js';
+import { ToolInputError } from './schema.js';
 
-/**
- * Verify a tool call before staging for confirmation.
- * Returns risk level and warnings. Does NOT block execution except for critical cases.
- */
-export async function verifyToolCall(toolName, userId, args) {
-  const warnings = [];
-  let risk = 'low';
-
-  switch (toolName) {
-    case 'diary.create': {
-      if (!args.content || args.content.trim().length === 0) {
-        return { risk: 'critical', warnings: ['Content is required'], canProceed: false };
-      }
-
-      if (args.content.length > 5000) {
-        warnings.push(`Content is ${args.content.length} characters (max 5000)`);
-        risk = 'high';
-      }
-
-      if (args.entryDate) {
-        const entryDate = new Date(args.entryDate);
-        const now = new Date();
-        const oneDayFromNow = new Date(now.getTime() + 24 * 60 * 60 * 1000);
-        const ninetyDaysAgo = new Date(now.getTime() - 90 * 24 * 60 * 60 * 1000);
-
-        if (entryDate > oneDayFromNow) {
-          warnings.push('This entry is dated in the future');
-          risk = 'medium';
-        }
-
-        if (entryDate < ninetyDaysAgo) {
-          const daysAgo = Math.floor((now - entryDate) / (24 * 60 * 60 * 1000));
-          warnings.push(`This entry is dated ${daysAgo} days ago`);
-          risk = 'medium';
-        }
-      }
-
-      const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
-      const recentSimilar = await DiaryEntry.findOne({
-        userId,
-        isArchived: false,
-        createdAt: { $gte: twentyFourHoursAgo },
-        content: { $regex: escapeRegex(args.content.slice(0, 100)), $options: 'i' }
-      });
-
-      if (recentSimilar) {
-        warnings.push('A similar entry was created in the last 24 hours');
-        risk = 'high';
-      }
-
-      return { risk, warnings, canProceed: true };
-    }
-
-    case 'diary.archive': {
-      if (!args.entryId) {
-        return { risk: 'critical', warnings: ['Entry ID is required'], canProceed: false };
-      }
-      return { risk: 'high', warnings: ['This will archive the entry (soft delete)'], canProceed: true };
-    }
-
-    case 'diary.list':
-    case 'diary.get': {
-      return { risk: 'low', warnings: [], canProceed: true };
-    }
-
-    default:
-      return { risk: 'low', warnings: [], canProceed: true };
+export async function verifyToolCall(tool, userId, args, { tripId: expectedTripId, recordUpdatedAt: expectedRecordUpdatedAt } = {}) {
+  const { name, risk } = tool;
+  const verification = { risk, warnings: [] };
+  let targetLabel;
+  let tripId;
+  let recordUpdatedAt;
+  if (name === 'money.create' && Math.abs(args.amount - Math.round(args.amount * 100) / 100) > 1e-8) {
+    throw new ToolInputError('Enter an amount with up to two decimal places.');
   }
-}
-
-function escapeRegex(string) {
-  return string.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  if (name === 'diary.create') {
+    const similar = await DiaryEntry.exists({
+      userId, isArchived: false, content: args.content,
+      createdAt: { $gte: new Date(Date.now() - 86400000) }
+    });
+    if (similar) verification.warnings.push('A matching journal entry was saved in the last 24 hours.');
+  }
+  if (name === 'diary.archive') {
+    const entry = await DiaryEntry.findOne({ _id: args.entryId, userId, isArchived: false }).select('title content');
+    if (!entry) throw new ToolInputError('This journal entry is no longer available.');
+    targetLabel = entry.title || entry.content.slice(0, 90);
+    verification.warnings.push('This entry will move out of your journal.');
+  }
+  if (['money.create', 'money.link_trip'].includes(name) && args.tripName) {
+    const trips = await findTrip(userId, args.tripName);
+    if (trips.length !== 1) throw new ToolInputError('Provide the unique title of an existing trip to link this expense.');
+    [tripId, targetLabel] = [trips[0]._id, trips[0].title];
+    if (expectedTripId && String(expectedTripId) !== String(tripId)) {
+      throw new ToolInputError('The matching trip has changed. Ask for a new proposal.');
+    }
+  }
+  if (name === 'money.link_trip') {
+    const expense = await getTransactionById(userId, args.transactionId);
+    if (!expense || expense.type !== 'expense') throw new ToolInputError('This expense is unavailable.');
+    recordUpdatedAt = expense.updatedAt;
+    if (expectedRecordUpdatedAt && +expectedRecordUpdatedAt !== +recordUpdatedAt) {
+      throw new ToolInputError('The expense has changed. Ask for a new proposal.');
+    }
+    if (expense.tripId && String(expense.tripId) !== String(tripId)) {
+      verification.warnings.push('This expense is already linked to a different trip.');
+    }
+    targetLabel = `${expense.note || expense.category} (${expense.amount}) → ${targetLabel}`;
+  }
+  return { targetLabel, tripId, recordUpdatedAt, verification };
 }

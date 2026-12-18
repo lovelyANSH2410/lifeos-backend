@@ -42,9 +42,10 @@ const generateOptimizationTips = (subscriptions) => {
 /**
  * Create a new subscription
  */
-export const createSubscription = async (userId, subscriptionData) => {
+export const createSubscription = async (userId, subscriptionData, { recordId } = {}) => {
   try {
     const subscription = await Subscription.create({
+      ...(recordId && { _id: recordId }),
       userId,
       ...subscriptionData
     });

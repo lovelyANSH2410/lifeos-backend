@@ -1,391 +1,169 @@
 import Conversation from './models/conversation.model.js';
+import Action from './models/action.model.js';
 import Usage from './models/usage.model.js';
 import BrainState from './models/brainState.model.js';
-import { streamChat as geminiStreamChat, generateContent as geminiGenerateContent } from './providers/gemini.provider.js';
-import { streamChat as openaiStreamChat, generateContent as openaiGenerateContent } from './providers/openai.provider.js';
-import { getToolsForProvider, normalizeToolName, isWriteTool, getTool } from './tools/registry.js';
-import { executeTool } from './tools/dispatcher.js';
-import { verifyToolCall } from './tools/verification.js';
-import { retrieveMemories, formatMemoriesForPrompt } from './memory/retriever.js';
-import { extractMemories } from './memory/extractor.js';
-import { buildSystemPrompt } from './prompts/system.prompt.js';
-import { LIMITS, MODELS } from './brain.config.js';
-
-/**
- * Get the appropriate provider functions based on model selection.
- */
-function getProvider(modelKey) {
-  if (modelKey === 'openai') {
-    return { streamChat: openaiStreamChat, generateContent: openaiGenerateContent };
-  }
-  return { streamChat: geminiStreamChat, generateContent: geminiGenerateContent };
-}
 import User from '../auth/auth.schema.js';
+import { streamChat as geminiStreamChat } from './providers/gemini.provider.js';
+import { streamChat as openaiStreamChat } from './providers/openai.provider.js';
+import { toolRegistry } from './tools/registry.js';
+import { buildConversationContext, fitsModelInput } from './runtime/context.js';
+import { runTurn } from './runtime/run-turn.js';
+import { captureMemories, memoryTool } from './memory/capture.js';
+import { retrieveMemories } from './memory/retriever.js';
+import { buildSystemPrompt } from './prompts/system.prompt.js';
+import { BRAIN_DEFAULTS, LIMITS, MODELS } from './brain.config.js';
+import { actionError, publicAction, stageAction } from './actions.js';
+import { costFor, reserveCall, settleCall } from './budget.js';
+import logger from '../../utils/logger.util.js';
+import { calendarDate } from './calendar.js';
 
-/**
- * Process a single turn in a conversation.
- * Async generator that yields SSE events to the controller.
- */
-export async function* processTurn({ userId, message, conversationId, model }) {
-  const startTime = Date.now();
+const providers = { gemini: geminiStreamChat, openai: openaiStreamChat };
 
-  // 1. Load or create conversation
-  let conversation;
-  if (conversationId) {
-    conversation = await Conversation.findOne({ _id: conversationId, userId });
-    if (!conversation) {
-      yield { type: 'error', data: { message: 'Conversation not found' } };
-      return;
-    }
-  } else {
-    conversation = await Conversation.create({
-      userId,
-      title: message.slice(0, 100),
-      messages: []
-    });
-  }
-
-  // 2. Load brain state
-  let brainState = await BrainState.findOne({ userId });
-  if (!brainState) {
-    brainState = await BrainState.create({ userId });
-  }
-
-  // 3. Load user info
-  const user = await User.findById(userId).select('name currency').lean();
-
-  // 4. Retrieve relevant memories
-  const memories = await retrieveMemories(userId, message);
-  const memoryContext = formatMemoriesForPrompt(memories);
-
-  // 5. Build conversation history (last N turns)
-  const recentMessages = conversation.messages.slice(-LIMITS.maxConversationHistoryTurns * 2);
-  const historyMessages = recentMessages.map(msg => ({
-    role: msg.role,
-    content: msg.content || ''
-  }));
-  historyMessages.push({ role: 'user', content: message });
-
-  // 6. Build system prompt
-  const systemPrompt = buildSystemPrompt({
-    userName: user?.name || 'User',
-    currency: user?.currency || 'INR',
-    timezone: brainState.preferences?.timezone || 'Asia/Kolkata',
-    currentDate: new Date().toISOString().split('T')[0],
-    memoryContext,
-    brainState: {
-      currentFocus: brainState.currentFocus,
-      recentModules: brainState.recentModules?.slice(0, 5)
-    }
-  });
-
-  // 7. Get tools and provider for this turn
-  const tools = getToolsForProvider();
-  const provider = getProvider(model);
-
-  // 8. Resolve model key to actual model name
-  const modelConfig = MODELS[model];
-  const modelName = modelConfig?.name;
-
-  // 9. Stream from LLM
-  let fullResponse = '';
-  const toolCalls = [];
-  let tokenUsage = { input: 0, output: 0, cached: 0 };
-
-  const stream = provider.streamChat({
-    messages: historyMessages,
-    systemPrompt,
-    tools,
-    model: modelName
-  });
-
-  for await (const event of stream) {
-    if (event.type === 'token') {
-      fullResponse += event.data.text;
-      yield { type: 'token', data: event.data };
-    }
-
-    if (event.type === 'tool_call') {
-      const internalName = normalizeToolName(event.data.name);
-      const toolDef = getTool(internalName);
-
-      if (!toolDef) {
-        yield { type: 'error', data: { message: `Unknown tool: ${internalName}` } };
-        continue;
-      }
-
-      const toolCall = {
-        ...event.data,
-        name: internalName,
-        category: toolDef.category,
-        risk: toolDef.risk
-      };
-
-      toolCalls.push(toolCall);
-      yield { type: 'tool_call', data: toolCall };
-
-      // Read tools: execute immediately
-      if (!isWriteTool(internalName)) {
-        try {
-          const result = await executeTool(internalName, userId, toolCall.arguments);
-          toolCall.status = 'executed';
-          toolCall.result = result;
-          yield {
-            type: 'tool_result',
-            data: { toolCallId: toolCall.id, name: internalName, result, isError: false }
-          };
-        } catch (error) {
-          toolCall.status = 'failed';
-          toolCall.result = { error: error.message };
-          yield {
-            type: 'tool_result',
-            data: { toolCallId: toolCall.id, name: internalName, result: { error: error.message }, isError: true }
-          };
-        }
-      } else {
-        // Write tools: verify then stage for confirmation
-        const verification = await verifyToolCall(internalName, userId, toolCall.arguments);
-        toolCall.verification = verification;
-        toolCall.risk = verification.risk;
-
-        if (!verification.canProceed) {
-          toolCall.status = 'failed';
-          yield {
-            type: 'tool_result',
-            data: {
-              toolCallId: toolCall.id,
-              name: internalName,
-              result: { error: verification.warnings.join('. ') },
-              isError: true
-            }
-          };
-        }
-        // If canProceed, tool call stays as 'pending' for frontend confirmation
-      }
-    }
-
-    if (event.type === 'done') {
-      tokenUsage = event.data.tokens;
-    }
-
-    if (event.type === 'error') {
-      yield { type: 'error', data: event.data };
-    }
-  }
-
-  // If read tools were executed, send results back to LLM for a human-friendly response
-  const executedTools = toolCalls.filter(tc => tc.status === 'executed');
-  if (executedTools.length > 0) {
-    const secondTurnMessages = [
-      ...historyMessages,
-      // Assistant turn: declared it wanted to call tools
-      {
-        role: 'assistant',
-        content: fullResponse || '',
-        tool_calls: executedTools.map(tc => ({
-          id: tc.id,
-          name: tc.name,
-          arguments: tc.arguments
-        }))
-      },
-      // Tool results
-      ...executedTools.map(tc => ({
-        role: 'tool',
-        tool_call_id: tc.id,
-        name: tc.name,
-        content: tc.result
-      }))
-    ];
-
-    const secondStream = provider.streamChat({
-      messages: secondTurnMessages,
-      systemPrompt,
-      tools,
-      model: modelName
-    });
-
-    for await (const event of secondStream) {
-      if (event.type === 'token') {
-        fullResponse += event.data.text;
-        yield { type: 'token', data: event.data };
-      }
-      if (event.type === 'done') {
-        tokenUsage.input += event.data.tokens.input || 0;
-        tokenUsage.output += event.data.tokens.output || 0;
-        tokenUsage.cached += event.data.tokens.cached || 0;
-      }
-      if (event.type === 'error') {
-        yield { type: 'error', data: event.data };
-      }
-    }
-  }
-
-  // 9. Save user message to conversation
-  conversation.messages.push({
-    role: 'user',
-    content: message,
-    createdAt: new Date()
-  });
-
-  // 10. Save assistant message to conversation
-  conversation.messages.push({
-    role: 'assistant',
-    content: fullResponse,
-    toolCalls: toolCalls.map(tc => ({
-      id: tc.id,
-      name: tc.name,
-      arguments: tc.arguments,
-      status: tc.status || 'pending',
-      result: tc.result,
-      verification: tc.verification
-    })),
-    model: model || 'gemini',
-    tokens: tokenUsage,
-    cost: calculateCost(tokenUsage),
-    memoriesUsed: memories.map(m => m._id),
-    latencyMs: Date.now() - startTime
-  });
-
-  conversation.totalTokens += (tokenUsage.input + tokenUsage.output);
-  conversation.totalCost += calculateCost(tokenUsage, model);
-  conversation.lastModel = model || 'gemini';
-  await conversation.save();
-
-  // 11. Track usage (async)
-  trackUsage(userId, tokenUsage, toolCalls.length, model).catch(() => {});
-
-  // 12. Update brain state (async)
-  updateBrainState(userId, brainState, 'diary', toolCalls).catch(() => {});
-
-  // 13. Extract memories (async, non-blocking)
-  extractMemories(userId, message, fullResponse, conversation._id, toolCalls).catch(() => {});
-
-  // 14. Yield completion event
-  yield {
-    type: 'done',
-    data: {
-      conversationId: conversation._id,
-      model: model || 'gemini',
-      tokens: tokenUsage,
-      cost: calculateCost(tokenUsage),
-      latencyMs: Date.now() - startTime,
-      pendingToolCalls: toolCalls
-        .filter(tc => tc.status === 'pending')
-        .map(tc => ({ id: tc.id, name: tc.name, arguments: tc.arguments, risk: tc.risk }))
-    }
+export async function getUserContext(userId) {
+  const [brainState, user] = await Promise.all([
+    BrainState.findOne({ userId }).select('preferences.timezone').lean(),
+    User.findById(userId).select('name currency').lean()
+  ]);
+  const timeZone = brainState?.preferences?.timezone || BRAIN_DEFAULTS.timezone;
+  const currency = /^[A-Z]{3}$/.test(user?.currency) ? user.currency : BRAIN_DEFAULTS.currency;
+  const currentDate = calendarDate(new Date(), timeZone);
+  const day = new Date(currentDate);
+  const monday = day.getUTCDate() - ((day.getUTCDay() + 6) % 7);
+  const dateAt = offset => {
+    const date = new Date(day);
+    date.setUTCDate(monday + offset);
+    return date.toISOString().slice(0, 10);
+  };
+  return {
+    userName: user?.name || 'User', timeZone, currency, currentDate,
+    weekdays: { thisWeek: dateAt(0), lastWeek: dateAt(-7), lastWeekEnd: dateAt(-1) }
   };
 }
 
-/**
- * Execute a confirmed tool call (called from controller after user confirms).
- */
-export async function executeConfirmedTool(userId, toolCallId, conversationId, editedArgs) {
-  const conversation = await Conversation.findOne({ _id: conversationId, userId });
-  if (!conversation) throw new Error('Conversation not found');
-
-  let toolCall = null;
-  for (const msg of conversation.messages) {
-    if (!msg.toolCalls) continue;
-    const found = msg.toolCalls.find(tc => tc.id === toolCallId && tc.status === 'pending');
-    if (found) { toolCall = found; break; }
-  }
-
-  if (!toolCall) throw new Error('Tool call not found or already executed');
-
-  const args = editedArgs || toolCall.arguments;
-
+async function runModel(request, userId, date, model, maxOutputTokens, signal, onText) {
+  signal?.throwIfAborted();
+  const reserved = await reserveCall(userId, date, model, maxOutputTokens);
+  const round = { text: '', calls: [], tokens: { input: 0, output: 0, cached: 0 } };
+  let usage;
+  let cost;
   try {
-    const result = await executeTool(toolCall.name, userId, args);
-    toolCall.status = 'executed';
-    toolCall.result = result;
-    toolCall.arguments = args;
-    await conversation.save();
-    return { success: true, result };
-  } catch (error) {
-    toolCall.status = 'failed';
-    toolCall.result = { error: error.message };
-    await conversation.save();
-    return { success: false, error: error.message };
-  }
-}
-
-/**
- * Get conversation history for a user.
- */
-export async function getConversations(userId, { limit = 20, skip = 0 } = {}) {
-  return Conversation.find({ userId })
-    .sort({ updatedAt: -1 })
-    .limit(limit)
-    .skip(skip)
-    .select('title totalTokens totalCost lastModel updatedAt createdAt')
-    .lean();
-}
-
-/**
- * Get a single conversation with all messages.
- */
-export async function getConversation(conversationId, userId) {
-  return Conversation.findOne({ _id: conversationId, userId }).lean();
-}
-
-/**
- * Delete a conversation.
- */
-export async function deleteConversation(conversationId, userId) {
-  return Conversation.findOneAndDelete({ _id: conversationId, userId });
-}
-
-// --- Internal helpers ---
-
-function calculateCost(tokens, modelKey = 'gemini') {
-  const modelConfig = MODELS[modelKey] || MODELS.gemini;
-  const inputCost = (tokens.input / 1_000_000) * modelConfig.inputPricePerMillion;
-  const outputCost = (tokens.output / 1_000_000) * modelConfig.outputPricePerMillion;
-  return inputCost + outputCost;
-}
-
-async function trackUsage(userId, tokens, toolCallCount, model) {
-  const today = new Date().toISOString().split('T')[0];
-  const cost = calculateCost(tokens);
-
-  await Usage.findOneAndUpdate(
-    { userId, date: today },
-    {
-      $inc: {
-        turns: 1,
-        totalInputTokens: tokens.input || 0,
-        totalOutputTokens: tokens.output || 0,
-        cachedTokens: tokens.cached || 0,
-        totalCost: cost,
-        toolCalls: toolCallCount,
-      },
-      $set: { [`models.${model || 'gemini'}`]: true }
-    },
-    { upsert: true }
-  );
-}
-
-async function updateBrainState(userId, brainState, module, toolCalls) {
-  const updateOps = {
-    $set: { lastInteractionAt: new Date() },
-    $inc: { totalConversations: 1, totalToolCalls: toolCalls.length }
-  };
-
-  const existing = brainState.recentModules?.find(m => m.module === module);
-  if (existing) {
-    await BrainState.updateOne(
-      { userId, 'recentModules.module': module },
-      {
-        $set: { 'recentModules.$.lastAccessed': new Date() },
-        $inc: { 'recentModules.$.accessCount': 1 }
+    for await (const event of providers[model]({
+      ...request, model: MODELS[model].name, maxOutputTokens, signal
+    })) {
+      if (event.type === 'token') {
+        round.text += event.data.text;
+        if (!round.calls.length) onText?.(event.data.text);
+      } else if (event.type === 'tool_call') {
+        round.calls.push(event.data);
+      } else if (event.type === 'done') {
+        if (event.data.tokens.input || event.data.tokens.output) usage = event.data.tokens;
+        round.finishReason = event.data.finishReason;
+        round.providerParts = event.data.providerParts;
+      } else if (event.type === 'error') {
+        signal?.throwIfAborted();
+        throw actionError('The AI provider could not finish the request. Try again shortly.', 502);
       }
-    );
-  } else {
-    await BrainState.updateOne(
-      { userId },
-      { $push: { recentModules: { module, lastAccessed: new Date(), accessCount: 1 } } }
-    );
+    }
+    signal?.throwIfAborted();
+  } finally {
+    cost = await settleCall(userId, date, model, reserved, usage);
+  }
+  return { ...round, tokens: usage ?? round.tokens, cost };
+}
+
+async function readActionStates(conversationId, userId) {
+  if (!conversationId) return new Map();
+  const actions = await Action.find({ conversationId, userId }).lean();
+  return new Map(actions.map(action => [String(action._id), publicAction(action)]));
+}
+
+export async function* processTurn({ userId, message, conversationId, model, date, signal, onProgress }) {
+  const startedAt = Date.now();
+  let conversation = conversationId && await Conversation.findOne({ _id: conversationId, userId }).lean();
+  if (conversationId && !conversation) throw actionError('Conversation not found.', 404);
+  if (conversation?.messages.length >= LIMITS.maxTurnsPerConversation * 2) {
+    throw actionError('This conversation is full. Start a new chat to continue.', 409);
   }
 
-  await BrainState.updateOne({ userId }, updateOps);
+  const [context, memories, actions] = await Promise.all([
+    getUserContext(userId), retrieveMemories(userId, message), readActionStates(conversationId, userId)
+  ]);
+  const baseSystemPrompt = buildSystemPrompt({ ...context, memories });
+  const request = buildConversationContext({
+    messages: conversation?.messages ?? [], summary: conversation?.summary,
+    actions, message, systemPrompt: baseSystemPrompt,
+    tools: [...toolRegistry.declarations(), memoryTool]
+  });
+  if (!fitsModelInput(request)) throw actionError('This message is too long for the AI Brain.');
+  signal?.throwIfAborted();
+  if (!conversation) conversation = await Conversation.create({ userId, title: message.slice(0, 100) });
+
+  const stagedIds = [];
+  const result = await runTurn({
+    request, baseSystemPrompt, signal, scope: { userId, context, conversationId: conversation._id, signal },
+    registry: toolRegistry, internalTool: memoryTool,
+    runModel: (next, outputLimit) => runModel(next, userId, date, model, outputLimit, signal,
+      text => onProgress?.('token', { text })),
+    clearDraft: () => onProgress?.('reset', {}),
+    async stage(name, args) {
+      const action = await stageAction(userId, conversation._id, name, args, context, signal);
+      stagedIds.push(action._id);
+      return publicAction(action);
+    }
+  });
+  const { content, toolCalls, tokens, cost, modelSteps, reason } = result;
+
+  const updated = await Conversation.updateOne({
+    _id: conversation._id, userId,
+    $expr: { $lt: [{ $size: '$messages' }, LIMITS.maxTurnsPerConversation * 2] }
+  }, {
+    $push: { messages: { $each: [
+      { role: 'user', content: message },
+      { role: 'assistant', content, toolCalls, model, tokens, cost,
+        modelSteps, stopReason: reason,
+        memoriesUsed: memories.map(memory => memory._id), latencyMs: Date.now() - startedAt }
+    ] } },
+    $inc: { totalTokens: tokens.input + tokens.output, totalCost: cost },
+    $set: { lastModel: model }
+  });
+  if (!updated.matchedCount) {
+    await Action.deleteMany({ _id: { $in: stagedIds }, userId });
+    throw actionError('This chat is no longer available. Start a new chat to continue.', 409);
+  }
+
+  let memoriesExtracted = 0;
+  if (!signal?.aborted && !result.hasWriteRequest && result.internalCalls.length) {
+    try {
+      memoriesExtracted = await captureMemories({
+        userId, conversationId: conversation._id, message,
+        proposals: result.internalCalls, currentDate: context.currentDate
+      });
+    } catch (error) {
+      logger.warn(`Brain memory save failed: ${error.name}`);
+    }
+  }
+  await Usage.updateOne({ userId, date }, { $inc: { toolCalls: toolCalls.length, memoriesExtracted } });
+  yield { type: 'done', data: { conversationId: conversation._id, model, tokens, cost, content, toolCalls } };
+}
+
+export function getConversations(userId, { limit = 20, skip = 0 } = {}) {
+  return Conversation.find({ userId }).sort({ updatedAt: -1 }).limit(limit).skip(skip)
+    .select('title totalTokens totalCost lastModel updatedAt createdAt').lean();
+}
+
+export async function getConversation(conversationId, userId) {
+  const conversation = await Conversation.findOne({ _id: conversationId, userId }).lean();
+  if (!conversation) return null;
+  const byId = await readActionStates(conversationId, userId);
+  for (const message of conversation.messages) {
+    message.toolCalls = message.toolCalls?.map(tool => byId.get(tool.id)
+      ?? (tool.status === 'pending' ? { ...tool, status: 'expired' } : tool));
+  }
+  return conversation;
+}
+
+export async function deleteConversation(conversationId, userId) {
+  const deleted = await Conversation.findOneAndDelete({ _id: conversationId, userId });
+  if (deleted) await Action.deleteMany({ conversationId, userId, status: { $ne: 'executing' } });
+  return deleted;
 }

@@ -5,9 +5,10 @@ import { MESSAGES } from '../../../config/constants.js';
 /**
  * Create a new debt entry
  */
-export const createDebt = async (userId, debtData) => {
+export const createDebt = async (userId, debtData, { recordId } = {}) => {
   try {
     const debt = await Debt.create({
+      ...(recordId && { _id: recordId }),
       userId,
       personName: debtData.personName.trim(),
       amount: debtData.amount,

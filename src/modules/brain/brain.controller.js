@@ -1,131 +1,109 @@
-import { processTurn, executeConfirmedTool, getConversations, getConversation, deleteConversation } from './brain.service.js';
+import mongoose from 'mongoose';
+import { processTurn, getUserContext, getConversations, getConversation, deleteConversation } from './brain.service.js';
+import { actionError, confirmAction, cancelAction } from './actions.js';
 import Usage from './models/usage.model.js';
-import { LIMITS } from './brain.config.js';
+import { BRAIN_DEFAULTS, LIMITS, MODELS } from './brain.config.js';
+import { startTurn, usageDay } from './budget.js';
 import { sendSuccess, sendError } from '../../utils/response.util.js';
 import logger from '../../utils/logger.util.js';
+import env from '../../config/env.js';
 
-/**
- * POST /api/brain/chat
- * SSE streaming endpoint.
- */
-export const chat = async (req, res) => {
+function requireId(id) {
+  if (!mongoose.isObjectIdOrHexString(id)) throw actionError('Invalid record ID.');
+  return id;
+}
+
+function endpoint(handler) {
+  return async (req, res) => {
+    try {
+      await handler(req, res);
+    } catch (error) {
+      if (error.status) return sendError(res, error.message, error.status);
+      logger.error(`Brain request failed: ${error.name}`);
+      return sendError(res, 'The AI Brain could not complete this request.', 500);
+    }
+  };
+}
+
+export const chat = endpoint(async (req, res) => {
   const userId = req.user.id;
-  const { message, conversationId, model } = req.body;
-
-  if (!message || typeof message !== 'string' || message.trim().length === 0) {
-    return sendError(res, 'Message is required', 400);
+  const { message, conversationId } = req.body || {};
+  let { model } = req.body || {};
+  if (typeof message !== 'string' || !message.trim() || Buffer.byteLength(message) > 8000) {
+    throw actionError('Enter a message of up to 8,000 bytes.');
   }
+  if (conversationId != null) requireId(conversationId);
+  if (model == null || model === 'auto') model = BRAIN_DEFAULTS.model;
+  if (typeof model !== 'string' || !Object.hasOwn(MODELS, model)) throw actionError('Select a supported AI model.');
+  const providerKey = model === 'gemini' ? env.GOOGLE_AI_API_KEY : env.OPENAI_API_KEY;
+  if (!providerKey?.trim()) throw actionError('This AI model is unavailable. Choose another model or try again later.', 503);
+  const date = usageDay();
+  await startTurn(userId, date);
 
-  // Check daily budget
-  const today = new Date().toISOString().split('T')[0];
-  const usage = await Usage.findOne({ userId, date: today });
-  if (usage && usage.totalCost >= LIMITS.maxDailyCostUsd) {
-    return sendError(res, 'Daily AI usage limit reached. Resets at midnight.', 429);
-  }
-
-  // Set SSE headers
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
-    'Cache-Control': 'no-cache',
+    'Cache-Control': 'no-cache, no-transform',
     'Connection': 'keep-alive',
     'X-Accel-Buffering': 'no'
   });
-
-  const sendEvent = (event, data) => {
-    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  const send = (type, data) => {
+    if (!res.destroyed) res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
   };
-
+  const disconnect = new AbortController();
+  const abort = () => disconnect.abort();
+  res.once('close', abort);
+  const signal = AbortSignal.any([disconnect.signal, AbortSignal.timeout(LIMITS.turnTimeoutMs)]);
   try {
-    const generator = processTurn({ userId, message, conversationId, model });
-
-    for await (const event of generator) {
-      sendEvent(event.type, event.data);
+    for await (const { type, data } of processTurn({ userId, message: message.trim(), conversationId, model, date, signal, onProgress: send })) {
       if (res.destroyed) break;
+      send(type, data);
     }
   } catch (error) {
-    logger.error(`Brain chat error: ${error.message}`);
-    sendEvent('error', { message: 'An error occurred while processing your request.' });
+    if (!error.status && !signal.aborted) logger.error(`Brain chat failed: ${error.name}`);
+    send('error', { message: signal.aborted ? 'The AI Brain ran out of time.' :
+      error.status ? error.message : 'The AI Brain could not finish this turn.' });
   } finally {
-    res.write('event: end\ndata: {}\n\n');
+    res.off('close', abort);
     res.end();
   }
-};
+});
 
-/**
- * POST /api/brain/execute
- * Execute a confirmed tool call.
- */
-export const executeConfirmed = async (req, res) => {
+export const executeConfirmed = endpoint(async (req, res) => {
   const userId = req.user.id;
-  const { toolCallId, conversationId, editedArgs } = req.body;
+  const { toolCallId, conversationId, editedArgs, confirmation } = req.body || {};
+  const action = await confirmAction({
+    userId, conversationId: requireId(conversationId), id: requireId(toolCallId),
+    editedArgs, confirmation, context: await getUserContext(userId)
+  });
+  return sendSuccess(res, action, 'Action updated');
+});
 
-  if (!toolCallId || !conversationId) {
-    return sendError(res, 'toolCallId and conversationId are required', 400);
-  }
+export const cancelProposed = endpoint(async (req, res) => {
+  const { toolCallId, conversationId } = req.body || {};
+  const action = await cancelAction(req.user.id, requireId(conversationId), requireId(toolCallId));
+  return sendSuccess(res, action, 'Action cancelled');
+});
 
-  try {
-    const result = await executeConfirmedTool(userId, toolCallId, conversationId, editedArgs);
-    return sendSuccess(res, 'Tool executed successfully', result);
-  } catch (error) {
-    logger.error(`Brain execute error: ${error.message}`);
-    return sendError(res, error.message, 400);
-  }
-};
+export const listConversations = endpoint(async (req, res) => {
+  const limit = Math.min(50, Math.max(1, Number.parseInt(req.query.limit, 10) || 20));
+  const skip = Math.max(0, Number.parseInt(req.query.skip, 10) || 0);
+  return sendSuccess(res, await getConversations(req.user.id, { limit, skip }), 'Conversations fetched');
+});
 
-/**
- * GET /api/brain/conversations
- */
-export const listConversations = async (req, res) => {
-  try {
-    const userId = req.user.id;
-    const { limit = 20, skip = 0 } = req.query;
-    const conversations = await getConversations(userId, { limit: parseInt(limit), skip: parseInt(skip) });
-    return sendSuccess(res, 'Conversations fetched', conversations);
-  } catch (error) {
-    logger.error(`List conversations error: ${error.message}`);
-    return sendError(res, error.message, 500);
-  }
-};
+export const getConversationById = endpoint(async (req, res) => {
+  const conversation = await getConversation(requireId(req.params.id), req.user.id);
+  if (!conversation) throw actionError('Conversation not found.', 404);
+  return sendSuccess(res, conversation, 'Conversation fetched');
+});
 
-/**
- * GET /api/brain/conversations/:id
- */
-export const getConversationById = async (req, res) => {
-  try {
-    const conversation = await getConversation(req.params.id, req.user.id);
-    if (!conversation) return sendError(res, 'Conversation not found', 404);
-    return sendSuccess(res, 'Conversation fetched', conversation);
-  } catch (error) {
-    logger.error(`Get conversation error: ${error.message}`);
-    return sendError(res, error.message, 500);
-  }
-};
+export const deleteConversationById = endpoint(async (req, res) => {
+  const result = await deleteConversation(requireId(req.params.id), req.user.id);
+  if (!result) throw actionError('Conversation not found.', 404);
+  return sendSuccess(res, null, 'Conversation deleted');
+});
 
-/**
- * DELETE /api/brain/conversations/:id
- */
-export const deleteConversationById = async (req, res) => {
-  try {
-    const result = await deleteConversation(req.params.id, req.user.id);
-    if (!result) return sendError(res, 'Conversation not found', 404);
-    return sendSuccess(res, 'Conversation deleted');
-  } catch (error) {
-    logger.error(`Delete conversation error: ${error.message}`);
-    return sendError(res, error.message, 500);
-  }
-};
-
-/**
- * GET /api/brain/usage
- */
-export const getUsage = async (req, res) => {
-  try {
-    const userId = req.user.id;
-    const today = new Date().toISOString().split('T')[0];
-    const usage = await Usage.findOne({ userId, date: today }).lean();
-    return sendSuccess(res, 'Usage fetched', usage || { date: today, turns: 0, totalCost: 0 });
-  } catch (error) {
-    logger.error(`Get usage error: ${error.message}`);
-    return sendError(res, error.message, 500);
-  }
-};
+export const getUsage = endpoint(async (req, res) => {
+  const date = usageDay();
+  const usage = await Usage.findOne({ userId: req.user.id, date }).lean();
+  return sendSuccess(res, usage || { date, turns: 0, totalCost: 0 }, 'Usage fetched');
+});

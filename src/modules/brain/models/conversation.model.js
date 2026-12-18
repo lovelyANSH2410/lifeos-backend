@@ -7,6 +7,7 @@ const messageSchema = new mongoose.Schema({
     required: true
   },
   content: String,
+  source: { type: String, enum: ['live'] },
 
   toolCalls: [{
     id: String,
@@ -14,10 +15,14 @@ const messageSchema = new mongoose.Schema({
     arguments: mongoose.Schema.Types.Mixed,
     status: {
       type: String,
-      enum: ['pending', 'confirmed', 'executed', 'failed'],
+      enum: ['pending', 'confirmed', 'executing', 'executed', 'failed', 'cancelled', 'expired'],
       default: 'pending'
     },
     result: mongoose.Schema.Types.Mixed,
+    expiresAt: Date,
+    category: String,
+    confirmationPhrase: String,
+    targetLabel: String,
     verification: {
       risk: { type: String, enum: ['low', 'medium', 'high', 'critical'] },
       warnings: [String],
@@ -39,6 +44,8 @@ const messageSchema = new mongoose.Schema({
   },
   cost: Number,
   memoriesUsed: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Memory' }],
+  modelSteps: Number,
+  stopReason: String,
   latencyMs: Number
 }, { timestamps: true });
 

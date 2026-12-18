@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import OpenAI from 'openai';
 import env from '../../../config/env.js';
 import { MODELS } from '../brain.config.js';
@@ -6,7 +7,7 @@ let openai = null;
 
 function getClient() {
   if (!openai) {
-    openai = new OpenAI({ apiKey: env.OPENAI_API_KEY });
+    openai = new OpenAI({ apiKey: env.OPENAI_API_KEY, maxRetries: 0, timeout: 30000 });
   }
   return openai;
 }
@@ -15,7 +16,7 @@ function getClient() {
  * Stream a chat completion from OpenAI.
  * Yields typed events matching the Gemini provider interface: token, tool_call, done, error.
  */
-export async function* streamChat({ messages, systemPrompt, tools, model }) {
+export async function* streamChat({ messages, systemPrompt, tools, model, maxOutputTokens, signal }) {
   const modelName = model || MODELS.openai.name;
 
   try {
@@ -27,21 +28,21 @@ export async function* streamChat({ messages, systemPrompt, tools, model }) {
         if (msg.role === 'tool') {
           return {
             role: 'tool',
-            tool_call_id: msg.tool_call_id,
+            tool_call_id: msg.toolCallId,
             content: typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content)
           };
         }
         // Assistant message that contains tool calls (second turn context)
-        if (msg.role === 'assistant' && msg.tool_calls) {
+        if (msg.role === 'assistant' && msg.toolCalls) {
           return {
             role: 'assistant',
             content: msg.content || null,
-            tool_calls: msg.tool_calls.map(tc => ({
+            tool_calls: msg.toolCalls.map(tc => ({
               id: tc.id,
               type: 'function',
               function: {
-                name: tc.name.replace(/\./g, '_'),
-                arguments: JSON.stringify(tc.arguments)
+                name: tc.name,
+                arguments: tc.rawArguments ?? JSON.stringify(tc.arguments)
               }
             }))
           };
@@ -69,18 +70,19 @@ export async function* streamChat({ messages, systemPrompt, tools, model }) {
       stream: true,
       stream_options: { include_usage: true },
       temperature: 0.3,
-      max_tokens: MODELS.openai.maxOutputTokens,
+      max_tokens: maxOutputTokens,
     };
 
     if (openaiTools.length > 0) {
       request.tools = openaiTools;
     }
 
-    const stream = await getClient().chat.completions.create(request);
+    const stream = await getClient().chat.completions.create(request, { signal });
 
     let totalInputTokens = 0;
     let totalOutputTokens = 0;
     let cachedTokens = 0;
+    let finishReason;
 
     // Accumulate tool call arguments across chunks (OpenAI streams them incrementally)
     const pendingToolCalls = {};
@@ -97,6 +99,7 @@ export async function* streamChat({ messages, systemPrompt, tools, model }) {
 
       if (!choice) continue;
 
+      finishReason = choice.finish_reason ?? finishReason;
       const delta = choice.delta;
 
       // Text content
@@ -118,28 +121,24 @@ export async function* streamChat({ messages, systemPrompt, tools, model }) {
       }
     }
 
-    // Emit all accumulated tool calls now that arguments are complete
-    for (const tc of Object.values(pendingToolCalls)) {
-      if (!tc.name) continue;
+    for (const call of Object.values(pendingToolCalls)) {
+      if (!call.name) continue;
+      let args;
       try {
-        const args = JSON.parse(tc.arguments || '{}');
-        yield {
-          type: 'tool_call',
-          data: {
-            id: tc.id || `tc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-            name: tc.name,
-            arguments: args
-          }
-        };
-      } catch (e) {
-        // Malformed arguments — skip this tool call
+        args = JSON.parse(call.arguments || '{}');
+      } catch {
+        // Return an invalid-arguments result so the model can repair the call.
       }
+      yield { type: 'tool_call', data: {
+        id: call.id || randomUUID(), name: call.name,
+        arguments: args, rawArguments: call.arguments || '{}'
+      } };
     }
 
     yield {
       type: 'done',
       data: {
-        model: modelName,
+        finishReason,
         tokens: {
           input: totalInputTokens,
           output: totalOutputTokens,
@@ -154,29 +153,4 @@ export async function* streamChat({ messages, systemPrompt, tools, model }) {
       data: { message: error.message, code: error.code }
     };
   }
-}
-
-/**
- * Non-streaming generation for background tasks.
- */
-export async function generateContent({ prompt, model }) {
-  const modelName = model || MODELS.openai.name;
-
-  const response = await getClient().chat.completions.create({
-    model: modelName,
-    messages: [{ role: 'user', content: prompt }],
-    temperature: 0.2,
-    max_tokens: 2048,
-  });
-
-  const text = response.choices[0]?.message?.content || '';
-  const usage = response.usage || {};
-
-  return {
-    text,
-    tokens: {
-      input: usage.prompt_tokens || 0,
-      output: usage.completion_tokens || 0,
-    }
-  };
 }

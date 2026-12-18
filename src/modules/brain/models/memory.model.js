@@ -15,6 +15,7 @@ const memorySchema = new mongoose.Schema({
   },
 
   content: { type: String, required: true },
+  fingerprint: String,
   summary: { type: String, maxlength: 200 },
 
   episodic: {
@@ -42,6 +43,7 @@ const memorySchema = new mongoose.Schema({
     module: String,
     recordId: mongoose.Schema.Types.ObjectId,
     conversationId: mongoose.Schema.Types.ObjectId,
+    localDate: String,
     extractionMethod: { type: String, enum: ['auto', 'explicit', 'inferred'] }
   },
 
@@ -57,8 +59,11 @@ const memorySchema = new mongoose.Schema({
 
 memorySchema.index({ userId: 1, type: 1, relevanceScore: -1 });
 memorySchema.index({ userId: 1, tags: 1 });
-memorySchema.index({ userId: 1, expiresAt: 1 }, { expireAfterSeconds: 0 });
+memorySchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 memorySchema.index({ content: 'text', summary: 'text' });
+memorySchema.index({ userId: 1, fingerprint: 1 }, {
+  unique: true, partialFilterExpression: { fingerprint: { $type: 'string' } }
+});
 
 const Memory = mongoose.model('Memory', memorySchema);
 export default Memory;

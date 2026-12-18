@@ -1,98 +1,47 @@
+const mood = { type: 'string', enum: ['calm', 'happy', 'energetic', 'sad', 'nostalgic', 'stressed', 'grateful', 'neutral'] };
+const date = { type: 'string', format: 'date', description: 'Calendar date in YYYY-MM-DD format.' };
+const entryId = { type: 'string', pattern: '^[a-fA-F0-9]{24}$' };
+
 export const diaryTools = [
   {
     name: 'diary.create',
-    description: 'Create a new diary/journal entry for the user. Use this when the user wants to log something, write about their day, record a thought, or capture a memory.',
+    description: 'Propose saving the user’s journal entry. Keep their wording and set mood only when stated.',
     category: 'write',
     risk: 'medium',
     parameters: {
       type: 'object',
       properties: {
-        content: {
-          type: 'string',
-          description: 'The diary entry content. Required. Max 5000 characters.',
-        },
-        title: {
-          type: 'string',
-          description: 'Optional title for the entry. Max 120 characters.',
-        },
-        mood: {
-          type: 'string',
-          enum: ['calm', 'happy', 'energetic', 'sad', 'nostalgic', 'stressed', 'grateful', 'neutral'],
-          description: "The user's mood. Infer from context if not explicit. Default: neutral."
-        },
-        entryDate: {
-          type: 'string',
-          description: 'Date for the entry in YYYY-MM-DD format. Default: today. Infer from phrases like "yesterday", "last Monday".'
-        },
-        isPinned: {
-          type: 'boolean',
-          description: 'Whether to pin this entry. Default: false.'
-        }
+        content: { type: 'string', minLength: 1, maxLength: 5000 },
+        title: { type: 'string', maxLength: 120 },
+        mood,
+        entryDate: date,
+        isPinned: { type: 'boolean' }
       },
       required: ['content']
     }
   },
-
   {
     name: 'diary.list',
-    description: 'List diary entries with optional filters. Use this to answer questions like "what did I write last week?", "show my recent entries", "how many entries do I have this month?".',
+    description: 'Read or count journal entries for an optional date range or mood.',
     category: 'read',
-    risk: 'low',
     parameters: {
       type: 'object',
       properties: {
-        mood: {
-          type: 'string',
-          enum: ['calm', 'happy', 'energetic', 'sad', 'nostalgic', 'stressed', 'grateful', 'neutral'],
-          description: 'Filter by mood.'
-        },
-        fromDate: {
-          type: 'string',
-          description: 'Start date filter (YYYY-MM-DD). Use for "last week", "this month", etc.'
-        },
-        toDate: {
-          type: 'string',
-          description: 'End date filter (YYYY-MM-DD).'
-        },
-        limit: {
-          type: 'number',
-          description: 'Max entries to return. Default: 5 for summaries, 20 for lists.',
-        }
+        mood, fromDate: date, toDate: date, limit: { type: 'integer', minimum: 1, maximum: 10 }
       }
     }
   },
-
   {
     name: 'diary.get',
-    description: 'Get a specific diary entry by its ID. Use when the user asks about a particular entry.',
+    description: 'Read a journal entry by its known ID.',
     category: 'read',
-    risk: 'low',
-    parameters: {
-      type: 'object',
-      properties: {
-        entryId: {
-          type: 'string',
-          description: 'The MongoDB ObjectId of the diary entry.'
-        }
-      },
-      required: ['entryId']
-    }
+    parameters: { type: 'object', properties: { entryId }, required: ['entryId'] }
   },
-
   {
     name: 'diary.archive',
-    description: 'Archive (soft delete) a diary entry. The entry is hidden but not permanently deleted.',
+    description: 'Propose archiving a journal entry by its known ID.',
     category: 'destructive',
     risk: 'high',
-    parameters: {
-      type: 'object',
-      properties: {
-        entryId: {
-          type: 'string',
-          description: 'The MongoDB ObjectId of the diary entry to archive.'
-        }
-      },
-      required: ['entryId']
-    }
+    parameters: { type: 'object', properties: { entryId }, required: ['entryId'] }
   }
 ];

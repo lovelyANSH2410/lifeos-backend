@@ -6,7 +6,7 @@ import { MESSAGES } from '../../config/constants.js';
 /**
  * Create a new idea
  */
-export const createIdea = async (userId, ideaData, imageFile = null) => {
+export const createIdea = async (userId, ideaData, imageFile = null, { recordId } = {}) => {
   try {
     let image = null;
 
@@ -26,6 +26,7 @@ export const createIdea = async (userId, ideaData, imageFile = null) => {
 
     // Create idea
     const idea = await Idea.create({
+      ...(recordId && { _id: recordId }),
       userId,
       title: ideaData.title?.trim(),
       content: ideaData.content.trim(),

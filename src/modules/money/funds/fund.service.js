@@ -5,9 +5,10 @@ import { MESSAGES } from '../../../config/constants.js';
 /**
  * Create a new fund
  */
-export const createFund = async (userId, fundData) => {
+export const createFund = async (userId, fundData, { recordId } = {}) => {
   try {
     const fund = await Fund.create({
+      ...(recordId && { _id: recordId }),
       userId,
       name: fundData.name.trim(),
       type: fundData.type,

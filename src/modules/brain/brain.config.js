@@ -24,6 +24,8 @@ export const LIMITS = {
   maxConversationHistoryTurns: 6,
   maxMemoriesPerTurn: 10,
   maxToolCallsPerTurn: 5,
+  maxModelStepsPerTurn: 6,
+  turnTimeoutMs: 65000,
   maxDailyCostUsd: 1.20,
   maxDailyTurns: 300,
   confirmationExpiryMs: 120000,

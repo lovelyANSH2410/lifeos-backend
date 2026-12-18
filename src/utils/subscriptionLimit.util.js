@@ -59,7 +59,8 @@ const FEATURE_DISPLAY_NAMES = {
   gifting: 'Gift Ideas',
   subscriptions: 'Subscriptions',
   vault: 'Vault Credentials',
-  documents: 'Vault Documents'
+  documents: 'Vault Documents',
+  brain: 'AI Brain'
 };
 
 /**
@@ -116,14 +117,15 @@ export const checkSubscriptionLimit = async (userId, featureName) => {
     // Get feature limit
     const limit = getFeatureLimit(user, featureName);
 
-    // If limit is 0, feature is blocked (e.g., vault, documents for FREE)
+    // If limit is 0, feature is blocked (e.g., vault, documents for FREE, brain for non-LIFETIME)
     if (limit === 0) {
       const displayName = FEATURE_DISPLAY_NAMES[featureName] || featureName;
+      const planMsg = featureName === 'brain' ? 'the LIFETIME plan' : 'PRO/COUPLE/LIFETIME plans';
       return {
         allowed: false,
         currentCount: 0,
         limit: 0,
-        message: `${displayName} is only available in PRO/COUPLE/LIFETIME plans. Upgrade to unlock this feature.`
+        message: `${displayName} is only available in ${planMsg}. Upgrade to unlock this feature.`
       };
     }
 

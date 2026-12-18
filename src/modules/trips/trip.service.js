@@ -6,7 +6,7 @@ import { MESSAGES } from '../../config/constants.js';
 /**
  * Calculate trip status based on dates
  */
-const calculateTripStatus = (startDate, endDate, currentStatus) => {
+export const calculateTripStatus = (startDate, endDate, currentStatus) => {
   const now = new Date();
   const start = new Date(startDate);
   const end = new Date(endDate);
@@ -39,7 +39,7 @@ const calculateDaysToGo = (startDate) => {
 /**
  * Create a new trip
  */
-export const createTrip = async (userId, tripData, coverImageFile = null) => {
+export const createTrip = async (userId, tripData, coverImageFile = null, { recordId } = {}) => {
   try {
     let coverImage = null;
 
@@ -62,6 +62,7 @@ export const createTrip = async (userId, tripData, coverImageFile = null) => {
 
     // Create trip
     const trip = await Trip.create({
+      ...(recordId && { _id: recordId }),
       userId,
       title: tripData.title,
       location: {
@@ -405,3 +406,17 @@ export const cancelTrip = async (tripId, userId) => {
     throw error;
   }
 };
+
+/** Read itinerary records using calendar boundaries instead of potentially stale stored statuses. */
+export function searchTripRecords(userId, { period, todayStart, tomorrowStart, limit = 5 }) {
+  const filter = { userId, status: { $ne: 'cancelled' } };
+  if (period === 'past') filter.endDate = { $lt: todayStart };
+  if (period === 'upcoming') filter.startDate = { $gte: tomorrowStart };
+  if (period === 'ongoing') {
+    filter.startDate = { $lt: tomorrowStart };
+    filter.endDate = { $gte: todayStart };
+  }
+  const sort = period === 'past' ? { endDate: -1, startDate: -1, _id: -1 }
+    : { startDate: period === 'upcoming' ? 1 : -1, _id: -1 };
+  return Trip.find(filter).sort(sort).limit(limit).select('title location startDate endDate').lean();
+}

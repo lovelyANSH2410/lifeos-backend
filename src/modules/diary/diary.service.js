@@ -6,7 +6,7 @@ import { MESSAGES } from '../../config/constants.js';
 /**
  * Create a new diary entry
  */
-export const createDiaryEntry = async (userId, entryData, files = []) => {
+export const createDiaryEntry = async (userId, entryData, files = [], { recordId } = {}) => {
   try {
     // Upload images to Cloudinary if provided
     const images = [];
@@ -25,6 +25,7 @@ export const createDiaryEntry = async (userId, entryData, files = []) => {
 
     // Create diary entry
     const diaryEntry = await DiaryEntry.create({
+      ...(recordId && { _id: recordId }),
       userId,
       title: entryData.title,
       content: entryData.content,
@@ -130,7 +131,7 @@ export const getDiaryEntryById = async (entryId, userId) => {
 /**
  * Soft delete (archive) a diary entry
  */
-export const archiveDiaryEntry = async (entryId, userId) => {
+export const archiveDiaryEntry = async (entryId, userId, { preserveImages = false } = {}) => {
   try {
     const entry = await DiaryEntry.findOne({
       _id: entryId,
@@ -142,7 +143,7 @@ export const archiveDiaryEntry = async (entryId, userId) => {
     }
 
     // Delete images from Cloudinary
-    if (entry.images && entry.images.length > 0) {
+    if (!preserveImages && entry.images && entry.images.length > 0) {
       const publicIds = entry.images.map(img => img.publicId);
       try {
         await deleteImages(publicIds);

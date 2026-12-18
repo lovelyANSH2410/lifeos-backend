@@ -6,7 +6,7 @@ import { MESSAGES } from '../../config/constants.js';
 /**
  * Create a new gift idea
  */
-export const createGiftIdea = async (userId, ideaData, imageFiles = []) => {
+export const createGiftIdea = async (userId, ideaData, imageFiles = [], { recordId } = {}) => {
   try {
     // Upload images to Cloudinary if provided
     const images = [];
@@ -26,6 +26,7 @@ export const createGiftIdea = async (userId, ideaData, imageFiles = []) => {
 
     // Create gift idea
     const giftIdea = await GiftIdea.create({
+      ...(recordId && { _id: recordId }),
       userId,
       title: ideaData.title.trim(),
       description: ideaData.description?.trim(),

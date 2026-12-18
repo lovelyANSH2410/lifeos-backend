@@ -1,3 +1,4 @@
+import mongoose from 'mongoose';
 import Transaction from './transaction.model.js';
 import logger from '../../../utils/logger.util.js';
 import { MESSAGES } from '../../../config/constants.js';
@@ -5,9 +6,11 @@ import { MESSAGES } from '../../../config/constants.js';
 /**
  * Create a new transaction
  */
-export const createTransaction = async (userId, transactionData) => {
+export const createTransaction = async (userId, transactionData, { recordId, tripId } = {}) => {
   try {
     const transaction = await Transaction.create({
+      ...(recordId && { _id: recordId }),
+      ...(tripId && { tripId }),
       userId,
       amount: transactionData.amount,
       type: transactionData.type,
@@ -122,3 +125,36 @@ export const getMonthlyTransactions = async (userId, month) => {
     throw error;
   }
 };
+
+/** Return exact totals and a bounded sample from the same set of records. */
+export async function getTransactionEvidence(userId, filters) {
+  const { startDate, endDate, ...fields } = filters;
+  const match = { userId: new mongoose.Types.ObjectId(userId), ...fields };
+  if (startDate || endDate) {
+    match.date = {};
+    if (startDate) match.date.$gte = startDate;
+    if (endDate) match.date.$lte = endDate;
+  }
+  const [result] = await Transaction.aggregate([
+    { $match: match },
+    { $sort: { date: -1, _id: -1 } },
+    { $facet: {
+      totals: [{ $group: {
+        _id: '$type', count: { $sum: 1 },
+        amount: { $sum: { $toDecimal: '$amount' } }
+      } }, { $set: { amount: { $toDouble: '$amount' } } }],
+      records: [{ $limit: 10 }, { $project: { amount: 1, type: 1, category: 1, date: 1, note: 1, tripId: 1 } }]
+    } }
+  ]);
+  return result;
+}
+
+export function getTransactionById(userId, id) {
+  return Transaction.findOne({ _id: id, userId }).lean();
+}
+
+export function linkExpenseToTrip(userId, id, tripId, expectedUpdatedAt) {
+  return Transaction.findOneAndUpdate({
+    _id: id, userId, type: 'expense', updatedAt: expectedUpdatedAt
+  }, { $set: { tripId } }, { new: true }).lean();
+}

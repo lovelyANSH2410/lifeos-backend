@@ -76,6 +76,12 @@ export const canAccessFeature = (user, featureName) => {
       COUPLE: true,
       LIFETIME: true
     },
+    brain: {
+      FREE: false,
+      PRO: false,
+      COUPLE: false,
+      LIFETIME: true
+    },
     sharedFeatures: {
       FREE: false, // No shared features
       PRO: false,
@@ -175,6 +181,12 @@ export const getFeatureLimit = (user, featureName) => {
       FREE: 5,
       PRO: -1,
       COUPLE: -1,
+      LIFETIME: -1
+    },
+    brain: {
+      FREE: 0,
+      PRO: 0,
+      COUPLE: 0,
       LIFETIME: -1
     }
   };
