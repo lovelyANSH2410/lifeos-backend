@@ -35,6 +35,7 @@ const transactionSchema = new mongoose.Schema(
       trim: true,
       maxlength: [500, 'Note cannot exceed 500 characters']
     },
+    tripId: { type: mongoose.Schema.Types.ObjectId, ref: 'Trip' },
     source: {
       type: String,
       trim: true
@@ -50,6 +51,7 @@ transactionSchema.index({ userId: 1, date: -1 });
 transactionSchema.index({ userId: 1, type: 1 });
 transactionSchema.index({ userId: 1, category: 1 });
 transactionSchema.index({ userId: 1, type: 1, date: -1 });
+transactionSchema.index({ userId: 1, tripId: 1, type: 1, date: -1 });
 
 // Ensure user can only access their own transactions
 transactionSchema.methods.isOwner = function (userId) {

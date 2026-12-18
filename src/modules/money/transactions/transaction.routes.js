@@ -11,5 +11,6 @@ router.use(authenticate);
 router.post('/', transactionController.createTransaction);
 router.get('/', transactionController.getTransactions);
 router.get('/monthly', transactionController.getMonthlyTransactions);
+router.get('/:id', transactionController.getTransactionById);
 
 export default router;

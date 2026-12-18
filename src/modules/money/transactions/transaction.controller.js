@@ -159,3 +159,15 @@ export const getMonthlyTransactions = async (req, res, next) => {
     next(error);
   }
 };
+
+export const getTransactionById = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    if (!/^[a-f0-9]{24}$/i.test(id)) return sendError(res, 'Transaction not found.', 404);
+    const record = await transactionService.getTransactionById(req.user.id, id);
+    if (!record) return sendError(res, 'Transaction not found.', 404);
+    return sendSuccess(res, record, 'Transaction retrieved successfully');
+  } catch (error) {
+    next(error);
+  }
+};

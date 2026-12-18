@@ -5,9 +5,10 @@ import { MESSAGES } from '../../../config/constants.js';
 /**
  * Create a new income entry
  */
-export const createIncome = async (userId, incomeData) => {
+export const createIncome = async (userId, incomeData, { recordId } = {}) => {
   try {
     const income = await Income.create({
+      ...(recordId && { _id: recordId }),
       userId,
       name: incomeData.name.trim(),
       amount: incomeData.amount,

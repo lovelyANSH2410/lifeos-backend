@@ -6,7 +6,7 @@ import { MESSAGES } from '../../config/constants.js';
 /**
  * Create a new watch item
  */
-export const createWatchItem = async (userId, itemData, posterFile = null) => {
+export const createWatchItem = async (userId, itemData, posterFile = null, { recordId } = {}) => {
   try {
     // Handle poster: either upload file to Cloudinary OR store URL directly
     let poster = null;
@@ -40,6 +40,7 @@ export const createWatchItem = async (userId, itemData, posterFile = null) => {
 
     // Create watch item
     const watchItem = await WatchItem.create({
+      ...(recordId && { _id: recordId }),
       userId,
       title: itemData.title.trim(),
       description: itemData.description?.trim(),

@@ -5,9 +5,10 @@ import { MESSAGES } from '../../../config/constants.js';
 /**
  * Create a new wishlist item
  */
-export const createWishlistItem = async (userId, itemData) => {
+export const createWishlistItem = async (userId, itemData, { recordId } = {}) => {
   try {
     const wishlistItem = await WishlistItem.create({
+      ...(recordId && { _id: recordId }),
       userId,
       name: itemData.name.trim(),
       price: itemData.price,

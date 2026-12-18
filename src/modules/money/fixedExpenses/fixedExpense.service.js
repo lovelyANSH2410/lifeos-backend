@@ -5,9 +5,10 @@ import { MESSAGES } from '../../../config/constants.js';
 /**
  * Create a new fixed expense
  */
-export const createFixedExpense = async (userId, expenseData) => {
+export const createFixedExpense = async (userId, expenseData, { recordId } = {}) => {
   try {
     const fixedExpense = await FixedExpense.create({
+      ...(recordId && { _id: recordId }),
       userId,
       name: expenseData.name.trim(),
       amount: expenseData.amount,
